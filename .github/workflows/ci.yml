@@ -84,6 +84,8 @@ jobs:
       - run: go vet ./...
 
   test:
+    outputs:
+      detail: ${{ steps.report.outputs.detail }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -97,11 +99,18 @@ jobs:
           go-version-file: go.mod
           cache: false
       - name: test with race detector and coverage
+        shell: bash
         run: |
-          go test -race -covermode=atomic -coverprofile=coverage.out ./...
-          go tool cover -func=coverage.out | tail -n 1 | tee -a "$GITHUB_STEP_SUMMARY"
+          go test -json -race -covermode=atomic -coverprofile=coverage.out ./... | python3 -I "$GITHUB_WORKSPACE/.github/scripts/report.py" go-test-stream
+          go tool cover -func=coverage.out | tail -n 1 | tee "$RUNNER_TEMP/go-cover.txt"
+      - id: report
+        name: report
+        if: always()
+        run: python3 -I .github/scripts/report.py go-test
 
   fuzz:
+    outputs:
+      detail: ${{ steps.report.outputs.detail }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -114,7 +123,12 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - run: go test -run='^$' -fuzz='^FuzzAllow$' -fuzztime=30s ./src/internal/proxy
+      - shell: bash
+        run: go test -run='^$' -fuzz='^FuzzAllow$' -fuzztime=30s ./src/internal/proxy 2>&1 | tee "$RUNNER_TEMP/fuzz.log"
+      - id: report
+        name: report
+        if: always()
+        run: python3 -I .github/scripts/report.py fuzz
 
   build:
     runs-on: ubuntu-24.04
@@ -133,6 +147,8 @@ jobs:
       - run: go build ./...
 
   vulncheck:
+    outputs:
+      detail: ${{ steps.report.outputs.detail }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -146,9 +162,16 @@ jobs:
           go-version-file: go.mod
           cache: false
       - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+        shell: bash
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./... 2>&1 | tee "$RUNNER_TEMP/govulncheck.log"
+      - id: report
+        name: report
+        if: always()
+        run: python3 -I .github/scripts/report.py govulncheck
 
   secrets:
+    outputs:
+      detail: ${{ steps.report.outputs.detail }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -159,9 +182,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: gitleaks (full history)
-        run: docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f git /repo --redact --no-banner
+        shell: bash
+        run: docker run --rm -v "$PWD:/repo:ro" ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f git /repo --redact --no-banner 2>&1 | tee "$RUNNER_TEMP/gitleaks.log"
+      - id: report
+        name: report
+        if: always()
+        run: python3 -I .github/scripts/report.py gitleaks
 
   sast:
+    outputs:
+      detail: ${{ steps.report.outputs.detail }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -171,11 +201,16 @@ jobs:
         with:
           persist-credentials: false
       - name: semgrep
+        shell: bash
         run: |
           docker run --rm -v "$PWD:/src:ro" -w /src \
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
             semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402 \
-            semgrep scan --config p/golang --config p/dockerfile --config p/secrets --metrics=off --error
+            semgrep scan --config p/golang --config p/dockerfile --config p/secrets --metrics=off --error 2>&1 | tee "$RUNNER_TEMP/semgrep.log"
+      - id: report
+        name: report
+        if: always()
+        run: python3 -I .github/scripts/report.py semgrep
 
   codeql:
     runs-on: ubuntu-24.04
@@ -218,6 +253,8 @@ jobs:
           fail-on-severity: high
 
   dockerfile-lint:
+    outputs:
+      detail: ${{ steps.report.outputs.detail }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -227,11 +264,18 @@ jobs:
         with:
           persist-credentials: false
       - name: hadolint
+        shell: bash
         run: |
           docker run --rm -i hadolint/hadolint:v2.17.0-alpine@sha256:4bddb3dfc0f5183dfd32ddd0d63b4371a472b1845dd967aef63bc2cd7a89a480 \
-            hadolint --failure-threshold warning - < Dockerfile
+            hadolint --failure-threshold warning - < Dockerfile 2>&1 | tee "$RUNNER_TEMP/hadolint.log"
+      - id: report
+        name: report
+        if: always()
+        run: python3 -I .github/scripts/report.py hadolint
 
   image:
+    outputs:
+      detail: ${{ steps.report.outputs.detail }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     needs: [build, test]
@@ -271,8 +315,25 @@ jobs:
               aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
               image --scanners vuln,secret --severity HIGH,CRITICAL --exit-code 1 --no-progress "scan:$arch"
           done
+      - id: report
+        name: report
+        if: always()
+        shell: bash
+        run: |
+          for arch in amd64 arm64; do
+            docker image inspect "scan:$arch" > /dev/null 2>&1 || continue
+            docker image inspect --format '{{.Size}}' "scan:$arch" > "$RUNNER_TEMP/size-$arch"
+            # Counts of every severity, for the report only; the step above is the gate.
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache \
+              aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+              image --scanners vuln,secret --format json --quiet "scan:$arch" \
+              > "$RUNNER_TEMP/trivy-$arch.json" || rm -f "$RUNNER_TEMP/trivy-$arch.json"
+          done
+          python3 -I .github/scripts/report.py image
 
   publish:
+    outputs:
+      detail: ${{ steps.report.outputs.detail }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     needs: [workflow-lint, lint, format, typecheck, test, fuzz, build, vulncheck, secrets, sast, codeql, dependency-review, dockerfile-lint, image]
@@ -321,14 +382,134 @@ jobs:
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v3.1.7
-      - name: sign the image (keyless)
+      - id: sign
+        name: sign the image (keyless)
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: cosign sign --yes "ghcr.io/patrolon/patrolon-dockerproxy@$DIGEST"
-      - name: attest build provenance
+      - id: attest
+        name: attest build provenance
         if: github.event.repository.visibility == 'public' || vars.ENABLE_ATTESTATIONS == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/patrolon/patrolon-dockerproxy
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+      - id: report
+        name: report
+        if: always()
+        env:
+          IMAGE: ghcr.io/patrolon/patrolon-dockerproxy
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          SIGNED: ${{ steps.sign.outcome }}
+          ATTESTED: ${{ steps.attest.outcome }}
+        run: python3 -I .github/scripts/report.py publish
+
+  # One verdict for the whole run; make this the required status check.
+  summary:
+    needs: [workflow-lint, lint, format, typecheck, test, fuzz, build, vulncheck, secrets, sast, codeql, dependency-review, dockerfile-lint, image, publish]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: write the run summary
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          REPOSITORY: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          ACTOR: ${{ github.actor }}
+          EVENT: ${{ github.event_name }}
+          VISIBILITY: ${{ github.event.repository.visibility }}
+          CODE_SECURITY: ${{ vars.ENABLE_CODE_SECURITY }}
+        run: |
+          python3 -I - <<'PY'
+          import json, os, re, sys
+
+          needs = json.loads(os.environ["NEEDS"])
+          ABOUT = {
+              "workflow-lint": "actionlint and zizmor on the workflows",
+              "lint": "Static lint rules",
+              "format": "Formatting",
+              "typecheck": "Type checking",
+              "typecheck-ts": "TypeScript declarations",
+              "test": "Unit tests with coverage",
+              "fuzz": "Fuzzing of the request filter",
+              "build": "Build",
+              "vulncheck": "Known vulnerabilities (govulncheck)",
+              "audit": "Known vulnerabilities (bun audit)",
+              "secrets": "Secret scan (gitleaks)",
+              "sast": "Static security analysis (semgrep)",
+              "codeql": "CodeQL analysis",
+              "dependency-review": "New dependencies of a pull request",
+              "dockerfile-lint": "Dockerfile rules (hadolint)",
+              "image": "Image build and Trivy scan",
+              "publish": "Release: push, sign, attest",
+              "deploy": "Deploy to Cloudflare Pages",
+          }
+          OPTIONAL = {"codeql", "dependency-review", "publish", "deploy"}
+          ICON = {"success": "✅ passed", "failure": "❌ failed", "cancelled": "❌ cancelled", "skipped": "⏭️ skipped"}
+
+
+          def clean(text):
+              return re.sub(r"[^A-Za-z0-9 ._,:;/%()+=@\[\]-]", "_", str(text))[:200]
+
+
+          broken = [name for name, job in needs.items() if job["result"] in ("failure", "cancelled")]
+          code_security = os.environ["VISIBILITY"] == "public" or os.environ.get("CODE_SECURITY") == "true"
+
+
+          def why_skipped(name):
+              if name == "codeql" and not code_security:
+                  return "Private repository without GitHub Code Security (ENABLE_CODE_SECURITY is not true)"
+              if name == "dependency-review":
+                  if os.environ["EVENT"] != "pull_request":
+                      return "Runs on pull requests only"
+                  if not code_security:
+                      return "Private repository without GitHub Code Security (ENABLE_CODE_SECURITY is not true)"
+              if name == "publish" and not os.environ["REF"].startswith("refs/tags/v"):
+                  return "Releases run on v* tags only"
+              if name == "deploy":
+                  if os.environ["EVENT"] != "push" or os.environ["REF"] != "refs/heads/main":
+                      return "Deploys on pushes to main only"
+                  if not os.environ.get("PAGES_PROJECT"):
+                      return "Repository variable CLOUDFLARE_PAGES_PROJECT is empty"
+              if broken:
+                  return "An earlier job did not pass"
+              return "Skipped"
+
+
+          rows = []
+          for name, job in needs.items():
+              result = job["result"]
+              detail = (job.get("outputs") or {}).get("detail", "")
+              note = why_skipped(name) if result == "skipped" else clean(detail)
+              rows.append(f"| `{name}` | {ABOUT.get(name, '')} | {ICON.get(result, result)} | {note} |")
+
+          missing = [n for n, j in needs.items() if j["result"] == "skipped" and n not in OPTIONAL]
+          failed = bool(broken or missing)
+          count = [job["result"] for job in needs.values()]
+          verdict = "❌ Failed" if failed else "✅ Passed"
+          text = "\n".join([
+              f"## {verdict}: {clean(os.environ['REPOSITORY'])}",
+              "",
+              "| Ref | Commit | Triggered by | Event |",
+              "|---|---|---|---|",
+              f"| `{clean(os.environ['REF_NAME'])}` | `{clean(os.environ['SHA'][:7])}` | {clean(os.environ['ACTOR'])} | {clean(os.environ['EVENT'])} |",
+              "",
+              f"**{count.count('success')} passed, {count.count('failure') + count.count('cancelled')} failed, {count.count('skipped')} skipped**",
+              "",
+              "| Job | Check | Result | Details |",
+              "|---|---|---|---|",
+              *rows,
+              "",
+          ])
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              out.write(text)
+          if failed:
+              print("Not passed: " + ", ".join(broken + missing))
+              sys.exit(1)
+          PY
