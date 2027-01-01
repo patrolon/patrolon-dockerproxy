@@ -3,7 +3,6 @@ name: ci
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
 
 # Every job asks for exactly what it needs.
@@ -11,7 +10,7 @@ permissions: {}
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Actions are pinned to commits and tool images to digests; the comment or tag
 # names the release.
@@ -331,24 +330,41 @@ jobs:
           done
           python3 -I .github/scripts/report.py image
 
+  # The version this push to main releases; empty when it releases nothing.
+  version:
+    outputs:
+      tag: ${{ steps.next.outputs.tag }}
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: next
+        name: next version
+        run: |
+          tag="$(bash .github/scripts/next_version.sh)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release: ${tag:-nothing}"
+
   publish:
     outputs:
       detail: ${{ steps.report.outputs.detail }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    needs: [workflow-lint, lint, format, typecheck, test, fuzz, build, vulncheck, secrets, sast, codeql, dependency-review, dockerfile-lint, image]
+    needs: [version, workflow-lint, lint, format, typecheck, test, fuzz, build, vulncheck, secrets, sast, codeql, dependency-review, dockerfile-lint, image]
     # Jobs that are skipped on purpose must not block a release; failed ones do.
-    if: ${{ !failure() && !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
+    if: ${{ !failure() && !cancelled() && needs.version.outputs.tag != '' }}
     permissions:
       attestations: write
       contents: read
       id-token: write
       packages: write
     steps:
-      - name: check the tag
-        run: |
-          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
-          [[ "$GITHUB_REF_NAME" =~ $semver ]] || { echo "tag must look like v1.2.3 or v1.2.3-rc.1"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -367,7 +383,7 @@ jobs:
         with:
           images: ghcr.io/patrolon/patrolon-dockerproxy
           flavor: latest=auto
-          tags: type=semver,pattern={{version}}
+          tags: type=semver,pattern={{version}},value=${{ needs.version.outputs.tag }}
       - id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -405,6 +421,24 @@ jobs:
           SIGNED: ${{ steps.sign.outcome }}
           ATTESTED: ${{ steps.attest.outcome }}
         run: python3 -I .github/scripts/report.py publish
+
+  # Tags the commit once it is released, so a failed release can be run again.
+  tag:
+    needs: [version, publish]
+    if: ${{ !failure() && !cancelled() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: tag the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          object="$(gh api "repos/$GITHUB_REPOSITORY/git/tags" -f tag="$TAG" -f message="$TAG" -f object="$GITHUB_SHA" -f type=commit --jq .sha)"
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$object" --silent
+          echo "released $TAG"
 
   # One verdict for the whole run; make this the required status check.
   summary:
@@ -470,8 +504,8 @@ jobs:
                       return "Runs on pull requests only"
                   if not code_security:
                       return "Private repository without GitHub Code Security (ENABLE_CODE_SECURITY is not true)"
-              if name == "publish" and not os.environ["REF"].startswith("refs/tags/v"):
-                  return "Releases run on v* tags only"
+              if name == "publish" and not broken:
+                  return "Nothing new to release: pushes to main only, after a shipped change"
               if name == "deploy":
                   if os.environ["EVENT"] != "push" or os.environ["REF"] != "refs/heads/main":
                       return "Deploys on pushes to main only"
